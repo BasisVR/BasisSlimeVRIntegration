@@ -22,9 +22,9 @@ namespace Basis.Integration.SlimeVR
         public static readonly BasisSettingsBinding<bool> Enable =
             new BasisSettingsBinding<bool>("slimevr_enable", new BasisPlatformDefault<bool>(true));
 
-        /// <summary>Automatically apply SlimeVR's body proportions (eye height + arm span) to the Basis height system.</summary>
+        /// <summary>Opt-in: automatically apply SlimeVR's body proportions (eye height + arm span) to the Basis height system.</summary>
         public static readonly BasisSettingsBinding<bool> ApplyBodyMeasurements =
-            new BasisSettingsBinding<bool>("slimevr_applybodymeasurements", new BasisPlatformDefault<bool>(true));
+            new BasisSettingsBinding<bool>("slimevr_applybodymeasurements_v2", new BasisPlatformDefault<bool>(false));
 
         /// <summary>
         /// SlimeVR trackers announce their body part in their serial and bind to it automatically

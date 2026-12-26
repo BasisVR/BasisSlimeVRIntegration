@@ -2,11 +2,11 @@
 
 Connects Basis to a running [SlimeVR server](https://github.com/SlimeVR/SlimeVR-Server) over the
 [SolarXR protocol](https://github.com/SlimeVR/SolarXR-Protocol) and uses the data SlimeVR already
-has about your body, so you don't have to calibrate your size in Basis at all.
+has about your body. It can also set your size in Basis, if you turn that on.
 
 ## What it does
 
-- **Auto body size**: pulls SlimeVR's skeleton config (bone lengths + user height) and applies it
+- **Auto body size** (off by default, see Settings): pulls SlimeVR's skeleton config (bone lengths + user height) and applies it
   to the Basis height system. `PlayerEyeHeight` comes straight from SlimeVR's user height
   (its internal user height *is* the standing floor-to-eye height), and the arm span is derived
   from the skeleton: `SHOULDERS_WIDTH + 2 x (UPPER_ARM + LOWER_ARM + HAND_Y)` — the distance
@@ -66,7 +66,7 @@ Settings > Tracker Settings > SlimeVR:
 - **Connect To SlimeVR** (`slimevr_enable`, default on)
 - **Connection Method** (`slimevr_transport`, `"websocket"` default / `"pipe"`) — applied live;
   changing it reconnects.
-- **Auto Apply Body Measurements** (`slimevr_applybodymeasurements`, default on)
+- **Auto Apply Body Measurements** (`slimevr_applybodymeasurements_v2`, default off)
 - **Auto Bind SlimeVR Trackers** (`slimevr_autobind`, default on) — see auto tracker roles above.
 
 **Trust SteamVR Tracker Roles** on the same tab is a core framework setting, not part of this
