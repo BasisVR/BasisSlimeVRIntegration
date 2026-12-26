@@ -5,6 +5,7 @@ using System.IO.Pipes;
 using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Threading;
+using System.Threading.Tasks;
 using Google.FlatBuffers;
 using solarxr_protocol;
 using solarxr_protocol.datatypes;
@@ -193,7 +194,7 @@ namespace Basis.Integration.SlimeVR
         private volatile bool _running;
         private Thread _thread;
         private ISolarXRTransport _transport;
-        private readonly object _writeLock = new object();
+        private readonly SemaphoreSlim _writeGate = new SemaphoreSlim(1, 1);
         private CancellationTokenSource _cts;
         private uint _txId;
         private readonly System.Diagnostics.Stopwatch _pollClock = System.Diagnostics.Stopwatch.StartNew();
@@ -231,7 +232,7 @@ namespace Basis.Integration.SlimeVR
 
         public void RequestSkeletonConfig()
         {
-            TrySend(BuildRpc(b =>
+            _ = SendAsync(BuildRpc(b =>
             {
                 SkeletonConfigRequest.StartSkeletonConfigRequest(b);
                 return (RpcMessage.SkeletonConfigRequest, SkeletonConfigRequest.EndSkeletonConfigRequest(b).Value);
@@ -241,7 +242,7 @@ namespace Basis.Integration.SlimeVR
         /// <summary>Ask SlimeVR to run one of its resets (Yaw / Full / Mounting), same as the tray or GUI buttons.</summary>
         public void RequestReset(ResetType type)
         {
-            TrySend(BuildRpc(b =>
+            _ = SendAsync(BuildRpc(b =>
             {
                 ResetRequest.StartResetRequest(b);
                 ResetRequest.AddResetType(b, type);
@@ -265,7 +266,7 @@ namespace Basis.Integration.SlimeVR
                     _lastSkeletonPollMs = _pollClock.ElapsedMilliseconds;
                     if (EnableDataFeed)
                     {
-                        TrySend(BuildStartDataFeed());
+                        _ = SendAsync(BuildStartDataFeed());
                     }
 
                     ReadLoop(token);
@@ -447,7 +448,7 @@ namespace Basis.Integration.SlimeVR
                 }
                 case RpcMessage.HeartbeatRequest:
                 {
-                    TrySend(BuildRpc(b =>
+                    _ = SendAsync(BuildRpc(b =>
                     {
                         HeartbeatResponse.StartHeartbeatResponse(b);
                         return (RpcMessage.HeartbeatResponse, HeartbeatResponse.EndHeartbeatResponse(b).Value);
@@ -637,7 +638,7 @@ namespace Basis.Integration.SlimeVR
             return b.SizedByteArray();
         }
 
-        private void TrySend(byte[] payload)
+        private async Task SendAsync(byte[] payload)
         {
             try
             {
@@ -646,9 +647,14 @@ namespace Basis.Integration.SlimeVR
                 {
                     return;
                 }
-                lock (_writeLock)
+                await _writeGate.WaitAsync().ConfigureAwait(false);
+                try
                 {
-                    transport.WriteMessage(payload);
+                    await Task.Run(() => transport.WriteMessage(payload)).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _writeGate.Release();
                 }
             }
             catch (Exception e)

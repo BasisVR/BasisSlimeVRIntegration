@@ -2,7 +2,7 @@
   "name": "com.basis.integration.slimevr",
   "displayName": "Basis SlimeVR Integration",
   "version": "0.0.1",
-  "description": "Talks to a running SlimeVR server over its SolarXR protocol (named pipe / unix socket) and automatically applies the user's real body measurements to Basis: eye height, arm span and skeleton proportions come straight from SlimeVR, so no manual height calibration is needed. Also exposes live tracker status, battery levels and reset actions for other systems.",
+  "description": "Talks to a running SlimeVR server over its SolarXR protocol (named pipe / unix socket) and can apply the user's real body measurements to Basis (off by default): eye height and arm span then come straight from SlimeVR, with no manual height calibration. Also exposes live tracker status, battery levels and reset actions for other systems.",
   "author": {
     "name": "BasisVR",
     "url": "https://github.com/BasisVR"
