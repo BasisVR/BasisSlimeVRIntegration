@@ -6,7 +6,9 @@
         "BasisSDK",
         "BasisSettings",
         "BasisDebug",
-        "BasisCommon"
+        "BasisCommon",
+        "UnityEngine.UI",
+        "Unity.TextMeshPro"
     ],
     "includePlatforms": [],
     "excludePlatforms": [],

@@ -39,8 +39,14 @@ namespace Basis.Integration.SlimeVR
         public static BasisSlimeVRBodyMetrics LastBodyMetrics { get; private set; }
         public static SlimeVRSkeletonConfig LastSkeletonConfig { get; private set; }
 
-        /// <summary>Latest tracker snapshots (physical devices first, then synthetic). Main-thread only.</summary>
+        /// <summary>Latest tracker snapshots (physical devices first, then synthetic). Main-thread only, and only until the next packet: the snapshots are used again.</summary>
         public static readonly List<SlimeVRTrackerSnapshot> Trackers = new List<SlimeVRTrackerSnapshot>();
+        /// <summary>Goes up with every packet that reaches <see cref="Trackers"/>.</summary>
+        public static int TrackersRevision { get; private set; }
+        /// <summary>When the packet in <see cref="Trackers"/> came in, by <see cref="ClockSeconds"/>.</summary>
+        public static double TrackersArrivalSeconds { get; private set; }
+        /// <summary>A clock that runs on inside a frame and can be read from the thread the packets arrive on.</summary>
+        public static double ClockSeconds => System.Diagnostics.Stopwatch.GetTimestamp() / (double)System.Diagnostics.Stopwatch.Frequency;
 
         public static event Action<bool> OnConnectionChanged;
         public static event Action<BasisSlimeVRBodyMetrics> OnBodyMetricsChanged;
@@ -73,6 +79,10 @@ namespace Basis.Integration.SlimeVR
 
         [NoAutoStaticsCleanup] private static readonly object _trackerSwapLock = new object();
         private static List<SlimeVRTrackerSnapshot> _incomingTrackers;
+        private static double _incomingSeconds;
+        /// <summary>The list whose snapshots <see cref="Trackers"/> shows. Given back when the next one replaces it.</summary>
+        private static List<SlimeVRTrackerSnapshot> _shownTrackers;
+        [NoAutoStaticsCleanup] private static readonly Action _flushTrackers = FlushTrackers;
         private static bool _trackerFlushQueued;
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
@@ -131,7 +141,8 @@ namespace Basis.Integration.SlimeVR
                 LogError = message => BasisDebug.LogError(message, BasisDebug.LogTag.Device),
                 ConnectionChanged = connected => RunOnMainThread(() => HandleConnectionChanged(connected)),
                 SkeletonConfigReceived = config => RunOnMainThread(() => HandleSkeletonConfig(config)),
-                TrackersReceived = QueueTrackers
+                TrackersReceived = QueueTrackers,
+                ResetStatusReceived = (type, status) => RunOnMainThread(() => HandleResetStatus(type, status))
             };
             _client.Start();
             BasisDebug.Log($"SlimeVR integration enabled, watching for a local SlimeVR server ({_client.Transport})", BasisDebug.LogTag.Device);
@@ -329,22 +340,29 @@ namespace Basis.Integration.SlimeVR
             // accumulates datafeed updates.
             lock (_trackerSwapLock)
             {
+                if (_incomingTrackers != null)
+                {
+                    _client?.Pool.Return(_incomingTrackers);
+                }
                 _incomingTrackers = trackers;
+                _incomingSeconds = ClockSeconds;
                 if (_trackerFlushQueued)
                 {
                     return;
                 }
                 _trackerFlushQueued = true;
             }
-            RunOnMainThread(FlushTrackers);
+            RunOnMainThread(_flushTrackers);
         }
 
         private static void FlushTrackers()
         {
             List<SlimeVRTrackerSnapshot> latest;
+            double arrival;
             lock (_trackerSwapLock)
             {
                 latest = _incomingTrackers;
+                arrival = _incomingSeconds;
                 _incomingTrackers = null;
                 _trackerFlushQueued = false;
             }
@@ -354,6 +372,14 @@ namespace Basis.Integration.SlimeVR
             }
             Trackers.Clear();
             Trackers.AddRange(latest);
+            if (_shownTrackers != null)
+            {
+                _client?.Pool.Return(_shownTrackers);
+            }
+            _shownTrackers = latest;
+            TrackersArrivalSeconds = arrival;
+            TrackersRevision++;
+            NoteLastData();
             OnTrackersUpdated?.Invoke();
             EvaluateMountingFreshness();
         }
@@ -364,6 +390,7 @@ namespace Basis.Integration.SlimeVR
             if (!connected)
             {
                 Trackers.Clear();
+                _lastData.Clear();
                 OnTrackersUpdated?.Invoke();
             }
             OnConnectionChanged?.Invoke(connected);
@@ -413,8 +440,7 @@ namespace Basis.Integration.SlimeVR
         /// </summary>
         private static void EvaluateMountingFreshness()
         {
-            if (!BasisSlimeVRSettings.RecalibrateOnMountingChange.RawValue
-                || !IsConnected
+            if (!IsConnected
                 || !_hasMountingBaseline
                 || !BasisAvatarIKStageCalibration.HasFBIKTrackers)
             {
@@ -458,7 +484,8 @@ namespace Basis.Integration.SlimeVR
 
             // Seated defers (recapture needs the standing pose; OnPlayersHeightChanged re-checks on
             // stand). The cooldown stops a still-settling reset from firing a burst of recaptures.
-            if (SMModuleSitStand.IsSteatedMode
+            if (!BasisSlimeVRSettings.RecalibrateOnMountingChange.RawValue
+                || SMModuleSitStand.IsSteatedMode
                 || Time.realtimeSinceStartup - _lastRecaptureRealtime < RecaptureCooldownSeconds)
             {
                 return;

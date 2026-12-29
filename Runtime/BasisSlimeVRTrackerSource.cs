@@ -18,8 +18,8 @@ namespace Basis.Integration.SlimeVR
     ///
     /// Every created device carries the same "human://..." serial an OpenVR-sourced SlimeVR tracker
     /// would, so role assignment and calibration run through the existing pipeline unchanged. Poses are
-    /// placed into Basis playspace via an HMD-anchored transform (both frames are gravity-aligned, so the
-    /// HMD alone fixes the alignment) — which is why this needs SlimeVR to have an HMD reference.
+    /// placed into Basis playspace through <see cref="BasisSlimeVRPlayspaceAnchor"/>, learnt from the HMD seen in
+    /// both frames, which is why this needs SlimeVR to have an HMD reference.
     /// </summary>
     [AutoStaticsCleanup]
     public static partial class BasisSlimeVRTrackerSource
@@ -28,34 +28,65 @@ namespace Basis.Integration.SlimeVR
         private const string SerialPrefix = "human://";
         private const float ScanIntervalSeconds = 1f;
 
-        // SolarXR body part -> the SteamVR-driver serial token BasisAnnouncedTrackerRoles already maps.
-        private static readonly Dictionary<BodyPart, string> TokenByBodyPart = new Dictionary<BodyPart, string>
-        {
-            { BodyPart.WAIST, "WAIST" },
-            { BodyPart.HIP, "WAIST" },
-            { BodyPart.CHEST, "CHEST" },
-            { BodyPart.UPPER_CHEST, "CHEST" },
-            { BodyPart.LEFT_FOOT, "LEFT_FOOT" },
-            { BodyPart.RIGHT_FOOT, "RIGHT_FOOT" },
-            { BodyPart.LEFT_LOWER_LEG, "LEFT_KNEE" },
-            { BodyPart.RIGHT_LOWER_LEG, "RIGHT_KNEE" },
-            { BodyPart.LEFT_LOWER_ARM, "LEFT_ELBOW" },
-            { BodyPart.RIGHT_LOWER_ARM, "RIGHT_ELBOW" },
-        };
-
         private static readonly HashSet<BodyPart> _created = new HashSet<BodyPart>();
         private static readonly Dictionary<BodyPart, string> _desired = new Dictionary<BodyPart, string>();
         private static float _nextScanTime;
         private static bool _hooked;
 
-        // Per-frame memoized HMD anchor so every device shares one solve.
+        private static BasisSlimeVRPlayspaceAnchor _playspace;
+        private static int _pairedRevision;
+        private static double _pairedTime;
+        private static BasisSlimeVRHeadWalk _walk;
+        private static double _walkTime;
+        private static double _frameSeconds;
+        private const float LongestFrameSeconds = 0.1f;
+        private static float _usualFrameSeconds = 1f / 90f;
+        private static Vector3 _packetNeck;
+        /// <summary>From where the packet's neck stands in the playspace to where the current headset has it, by the walking share.</summary>
+        private static Vector3 _walkShift;
+        private static readonly Dictionary<BodyPart, PartFeed> _parts = new Dictionary<BodyPart, PartFeed>();
+
+        // Per-frame memoized anchor so every device shares one solve.
         private static int _anchorFrame = -1;
         private static bool _anchorValid;
         private static BasisSlimeVRFrameAlign.HmdAnchor _anchor;
+        private static float _anchorLift;
+
+        private sealed class PartFeed
+        {
+            public readonly BasisSlimeVRPartMotion Motion = new BasisSlimeVRPartMotion();
+            public int Revision = -1;
+        }
 
         /// <summary>True while at least one server-sourced tracker device exists (for status display).</summary>
         public static bool IsSourcing => _created.Count > 0;
         public static int SourcedCount => _created.Count;
+
+        /// <summary>SlimeVR trackers the VR runtime provides, told by the serial its SlimeVR driver gives them.</summary>
+        public static int RuntimeCount
+        {
+            get
+            {
+                if (BasisDeviceManagement.Instance == null)
+                {
+                    return 0;
+                }
+                int count = 0;
+                var devices = BasisDeviceManagement.Instance.AllInputDevices;
+                for (int i = 0; i < devices.Count; i++)
+                {
+                    BasisInput input = devices[i];
+                    if (input != null
+                        && input.SubSystemIdentifier != SubSystem
+                        && input.DeviceSerial != null
+                        && input.DeviceSerial.StartsWith(SerialPrefix, System.StringComparison.OrdinalIgnoreCase))
+                    {
+                        count++;
+                    }
+                }
+                return count;
+            }
+        }
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
         private static void Bootstrap()
@@ -112,7 +143,7 @@ namespace Basis.Integration.SlimeVR
 
             bool force = mode == BasisSlimeVRSettings.TrackerSourceForce;
 
-            CollectDesired(_desired);
+            BasisSlimeVRTrackerSelection.Collect(BasisSlimeVRBridge.Trackers, _desired);
 
             // Drop devices whose tracker is gone from the feed.
             _staleParts.Clear();
@@ -155,25 +186,6 @@ namespace Basis.Integration.SlimeVR
 
         private static readonly List<BodyPart> _staleParts = new List<BodyPart>();
 
-        private static void CollectDesired(Dictionary<BodyPart, string> desired)
-        {
-            desired.Clear();
-            List<SlimeVRTrackerSnapshot> trackers = BasisSlimeVRBridge.Trackers;
-            for (int i = 0; i < trackers.Count; i++)
-            {
-                SlimeVRTrackerSnapshot t = trackers[i];
-                if (!t.HasPosition || !TokenByBodyPart.TryGetValue(t.BodyPart, out string token))
-                {
-                    continue;
-                }
-                // One device per body part; a real (non-synthetic) tracker wins over a computed one.
-                if (!desired.ContainsKey(t.BodyPart) || !t.IsSynthetic)
-                {
-                    desired[t.BodyPart] = token;
-                }
-            }
-        }
-
         private static void CreateDevice(BodyPart part, string serial)
         {
             var go = new GameObject(UniqueId(part))
@@ -192,6 +204,7 @@ namespace Basis.Integration.SlimeVR
         {
             BasisDeviceManagement.Instance?.RemoveDevicesFrom(SubSystem, UniqueId(part));
             _created.Remove(part);
+            _parts.Remove(part);
         }
 
         private static void RemoveAll()
@@ -228,11 +241,13 @@ namespace Basis.Integration.SlimeVR
 
         // ---- Per-frame pose resolution (called by each device's RenderPollData) ----
 
-        public static bool TryGetTrackerPose(BodyPart part, out Vector3 position, out Quaternion rotation)
+        /// <summary>The pose in unscaled playspace; <paramref name="lift"/> is the vertical lift already in it (seated mode, play-space drag).</summary>
+        public static bool TryGetTrackerPose(BodyPart part, out Vector3 position, out Quaternion rotation, out float lift)
         {
             position = default;
             rotation = Quaternion.identity;
             EnsureAnchor();
+            lift = _anchorLift;
             if (!_anchorValid)
             {
                 return false;
@@ -241,11 +256,53 @@ namespace Basis.Integration.SlimeVR
             {
                 return false;
             }
-            position = _anchor.ApplyPosition(BasisSlimeVRFrameAlign.FlipHandedness(slimePos));
-            rotation = hasRot
-                ? _anchor.ApplyRotation(BasisSlimeVRFrameAlign.FlipHandedness(slimeRot))
-                : _anchor.ApplyRotation(Quaternion.identity);
+            Vector3 slimePosition = BasisSlimeVRFrameAlign.FlipHandedness(slimePos);
+            Quaternion slimeRotation = hasRot ? BasisSlimeVRFrameAlign.FlipHandedness(slimeRot) : Quaternion.identity;
+            float headShare = SharesHeadWalk(part) ? _walk.Share : 0f;
+            Carry(part, headShare, ref slimePosition, ref slimeRotation);
+            position = _anchor.ApplyPosition(slimePosition);
+            if (headShare > 0f)
+            {
+                position += _walkShift;
+            }
+            position.y += lift;
+            rotation = _anchor.ApplyRotation(slimeRotation);
             return true;
+        }
+
+        private static void Carry(BodyPart part, float headShare, ref Vector3 position, ref Quaternion rotation)
+        {
+            if (!_parts.TryGetValue(part, out PartFeed feed))
+            {
+                feed = new PartFeed();
+                _parts[part] = feed;
+            }
+            if (feed.Revision != BasisSlimeVRBridge.TrackersRevision)
+            {
+                feed.Revision = BasisSlimeVRBridge.TrackersRevision;
+                feed.Motion.Add(BasisSlimeVRBridge.TrackersArrivalSeconds, position, rotation, _packetNeck);
+            }
+            feed.Motion.Carry(_frameSeconds, headShare, BasisSlimeVRPartMotion.AheadSeconds(_usualFrameSeconds, IsFoot(part)), ref position, ref rotation);
+        }
+
+        private static bool IsFoot(BodyPart part) => part == BodyPart.LEFT_FOOT || part == BodyPart.RIGHT_FOOT;
+
+        private static bool SharesHeadWalk(BodyPart part)
+        {
+            switch (part)
+            {
+                case BodyPart.HIP:
+                case BodyPart.WAIST:
+                case BodyPart.CHEST:
+                case BodyPart.UPPER_CHEST:
+                case BodyPart.LEFT_UPPER_ARM:
+                case BodyPart.RIGHT_UPPER_ARM:
+                case BodyPart.LEFT_LOWER_ARM:
+                case BodyPart.RIGHT_LOWER_ARM:
+                    return true;
+                default:
+                    return false;
+            }
         }
 
         private static void EnsureAnchor()
@@ -257,22 +314,55 @@ namespace Basis.Integration.SlimeVR
             _anchorFrame = Time.frameCount;
             _anchorValid = false;
 
-            if (!TryGetBasisHmdPose(out Vector3 basisPos, out Quaternion basisRot))
+            if (!TryGetBasisHmd(out BasisInput hmd))
             {
                 return;
             }
             if (!TryGetSlimeHmd(out SlimeVRVec3 slimePos, out SlimeVRQuat slimeRot))
             {
+                _playspace = default;
+                _walk = default;
                 return;
             }
-            _anchor = BasisSlimeVRFrameAlign.BuildHmdAnchor(basisPos, basisRot, slimePos, slimeRot);
+            // The lift moves with a menu switch or a drag. Outside the placement it reaches the trackers in the same frame.
+            _anchorLift = hmd.PoseVerticalLift;
+            Vector3 basisPos = hmd.UnscaledDeviceCoord.position;
+            basisPos.y -= _anchorLift;
+            Quaternion basisRot = hmd.UnscaledDeviceCoord.rotation;
+
+            if (_pairedRevision != BasisSlimeVRBridge.TrackersRevision && (!hmd.PoseLost || !_playspace.Valid))
+            {
+                double now = Time.unscaledTimeAsDouble;
+                _playspace.Add(BasisSlimeVRFrameAlign.FlipHandedness(slimePos), BasisSlimeVRFrameAlign.FlipHandedness(slimeRot), basisPos, basisRot, (float)(now - _pairedTime));
+                _pairedRevision = BasisSlimeVRBridge.TrackersRevision;
+                _pairedTime = now;
+            }
+            // With no live headset the server's skeleton stands around a frozen head, so it has to be carried on the real one.
+            _anchor = _playspace.HeadsetLost ? BasisSlimeVRFrameAlign.BuildHmdAnchor(basisPos, basisRot, slimePos, slimeRot) : _playspace.Anchor;
             _anchorValid = _anchor.Valid;
+
+            _frameSeconds = BasisSlimeVRBridge.ClockSeconds;
+            _packetNeck = BasisSlimeVRHeadWalk.Neck(BasisSlimeVRFrameAlign.FlipHandedness(slimePos), BasisSlimeVRFrameAlign.FlipHandedness(slimeRot));
+            Vector3 neck = BasisSlimeVRHeadWalk.Neck(basisPos, basisRot);
+            float frameSeconds = (float)(_frameSeconds - _walkTime);
+            _walk.Add(neck, frameSeconds);
+            if (frameSeconds > 0f && frameSeconds < LongestFrameSeconds)
+            {
+                // Over about a second: a single slow frame must not move the trackers.
+                _usualFrameSeconds = Mathf.Lerp(_usualFrameSeconds, frameSeconds, frameSeconds);
+            }
+            _walkTime = _frameSeconds;
+            _walkShift = (neck - _anchor.ApplyPosition(_packetNeck)) * _walk.Share;
+            if (_playspace.HeadsetLost)
+            {
+                _walk = default;
+                _walkShift = Vector3.zero;
+            }
         }
 
-        private static bool TryGetBasisHmdPose(out Vector3 position, out Quaternion rotation)
+        private static bool TryGetBasisHmd(out BasisInput hmd)
         {
-            position = default;
-            rotation = Quaternion.identity;
+            hmd = null;
             if (BasisDeviceManagement.Instance == null)
             {
                 return false;
@@ -287,15 +377,14 @@ namespace Basis.Integration.SlimeVR
                 }
                 if (role == BasisBoneTrackedRole.CenterEye || role == BasisBoneTrackedRole.Head)
                 {
-                    position = input.UnscaledDeviceCoord.position;
-                    rotation = input.UnscaledDeviceCoord.rotation;
+                    hmd = input;
                     return true;
                 }
             }
             return false;
         }
 
-        private static bool TryGetSlimeHmd(out SlimeVRVec3 position, out SlimeVRQuat rotation)
+        internal static bool TryGetSlimeHmd(out SlimeVRVec3 position, out SlimeVRQuat rotation)
         {
             position = default;
             rotation = default;

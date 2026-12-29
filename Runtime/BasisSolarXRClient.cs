@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.IO.Pipes;
 using System.Net.Sockets;
 using System.Net.WebSockets;
@@ -62,6 +63,7 @@ namespace Basis.Integration.SlimeVR
         public string CustomName;
         public BodyPart BodyPart;
         public TrackerStatus Status;
+        public bool IsAsleep;
         public bool IsHmd;
         public bool IsComputed;
 
@@ -72,7 +74,9 @@ namespace Basis.Integration.SlimeVR
         public int RssiDbm;
 
         public bool HasDeviceId;
-        public byte DeviceId;
+        public ushort DeviceId;
+        /// <summary>Tells the trackers of one device apart; an extension is a second one on the same device.</summary>
+        public ushort TrackerId;
         /// <summary>True for entries from the synthetic (solved/computed) tracker list.</summary>
         public bool IsSynthetic;
 
@@ -102,6 +106,49 @@ namespace Basis.Integration.SlimeVR
         /// </summary>
         public bool HasMountingResetOrientation;
         public SlimeVRQuat MountingResetOrientation;
+
+        internal void SetBattery(bool known, byte percent)
+        {
+            // The server writes "unknown" and "charging" as -1, which arrives here as 255.
+            HasBattery = known && percent <= 100;
+            BatteryPercent = HasBattery ? percent : 0f;
+        }
+
+        internal void SetSignal(bool known, short dbm)
+        {
+            HasRssi = known && dbm < 0;
+            RssiDbm = HasRssi ? dbm : 0;
+        }
+
+        internal void Clear()
+        {
+            DeviceName = null;
+            DisplayName = null;
+            CustomName = null;
+            BodyPart = BodyPart.NONE;
+            Status = TrackerStatus.NONE;
+            IsAsleep = false;
+            IsHmd = false;
+            IsComputed = false;
+            HasBattery = false;
+            BatteryPercent = 0f;
+            BatteryVoltage = 0f;
+            HasRssi = false;
+            RssiDbm = 0;
+            HasDeviceId = false;
+            DeviceId = 0;
+            TrackerId = 0;
+            IsSynthetic = false;
+            IsImu = false;
+            HasPosition = false;
+            Position = default;
+            HasRotation = false;
+            Rotation = default;
+            HasMountingOrientation = false;
+            MountingOrientation = default;
+            HasMountingResetOrientation = false;
+            MountingResetOrientation = default;
+        }
 
         /// <summary>
         /// The mounting orientation currently in effect (reset overrides persisted). Returns false
@@ -176,7 +223,11 @@ namespace Basis.Integration.SlimeVR
         /// source the trackers directly from the SlimeVR server. Off by default — pure status/metadata.
         /// </summary>
         public bool EnablePoseFeed;
-        public ushort PoseFeedIntervalMs = 16;
+        /// <summary>
+        /// The server sends on its next tick after this, so 4 comes to a packet about every 6 ms. Slower than the frames it
+        /// shows as steps in a moving tracker.
+        /// </summary>
+        public ushort PoseFeedIntervalMs = 4;
 
         public Action<string> Log = _ => { };
         public Action<string> LogError = _ => { };
@@ -184,9 +235,16 @@ namespace Basis.Integration.SlimeVR
         // Worker-thread callbacks.
         public Action<bool> ConnectionChanged;
         public Action<SlimeVRSkeletonConfig> SkeletonConfigReceived;
+        /// <summary>The list belongs to the receiver until it gives it back to <see cref="Pool"/>.</summary>
         public Action<List<SlimeVRTrackerSnapshot>> TrackersReceived;
+        public readonly BasisSolarXRSnapshotPool Pool = new BasisSolarXRSnapshotPool();
+
+        /// <summary>A reset, asked for from here or anywhere else, started or is done.</summary>
+        public Action<ResetType, ResetStatus> ResetStatusReceived;
 
         public bool IsConnected { get; private set; }
+        /// <summary>The last try to reach the server got no answer.</summary>
+        public bool LastConnectFailed { get; private set; }
         public bool IsRunning => _running;
         /// <summary>"pipe", "socket" or "websocket" while connected.</summary>
         public string TransportName { get; private set; }
@@ -194,12 +252,15 @@ namespace Basis.Integration.SlimeVR
         private volatile bool _running;
         private Thread _thread;
         private ISolarXRTransport _transport;
+        private static readonly byte[] EmptyBundle = BuildEmptyBundle();
         private readonly SemaphoreSlim _writeGate = new SemaphoreSlim(1, 1);
         private CancellationTokenSource _cts;
         private uint _txId;
         private readonly System.Diagnostics.Stopwatch _pollClock = System.Diagnostics.Stopwatch.StartNew();
         private long _lastSkeletonPollMs;
         private bool _warnedMutePipe;
+        /// <summary>The server sends bones (version 22 on). Null until its first update told.</summary>
+        private bool? _sendsBones;
 
         public void Start()
         {
@@ -232,6 +293,11 @@ namespace Basis.Integration.SlimeVR
 
         public void RequestSkeletonConfig()
         {
+            if (_sendsBones == true)
+            {
+                _ = SendAsync(BasisSolarXRBoneFeed.BuildSkeletonRequest(++_txId));
+                return;
+            }
             _ = SendAsync(BuildRpc(b =>
             {
                 SkeletonConfigRequest.StartSkeletonConfigRequest(b);
@@ -242,6 +308,11 @@ namespace Basis.Integration.SlimeVR
         /// <summary>Ask SlimeVR to run one of its resets (Yaw / Full / Mounting), same as the tray or GUI buttons.</summary>
         public void RequestReset(ResetType type)
         {
+            if (_sendsBones == true)
+            {
+                _ = SendAsync(BasisSolarXRBoneFeed.BuildResetRequest(type, ++_txId));
+                return;
+            }
             _ = SendAsync(BuildRpc(b =>
             {
                 ResetRequest.StartResetRequest(b);
@@ -259,20 +330,27 @@ namespace Basis.Integration.SlimeVR
                 {
                     _transport = Connect(token);
                     IsConnected = true;
+                    LastConnectFailed = false;
                     Log($"Connected to SlimeVR over {TransportName}");
+                    _sendsBones = null;
                     ConnectionChanged?.Invoke(true);
 
-                    RequestSkeletonConfig();
                     _lastSkeletonPollMs = _pollClock.ElapsedMilliseconds;
                     if (EnableDataFeed)
                     {
+                        // The first update tells how this server wants to be asked for the rest.
                         _ = SendAsync(BuildStartDataFeed());
+                    }
+                    else
+                    {
+                        RequestSkeletonConfig();
                     }
 
                     ReadLoop(token);
                 }
                 catch (Exception e)
                 {
+                    LastConnectFailed = !IsConnected;
                     if (_running && IsConnected)
                     {
                         Log($"SlimeVR connection lost: {e.Message}");
@@ -363,13 +441,13 @@ namespace Basis.Integration.SlimeVR
         private void ReadLoop(CancellationToken token)
         {
             bool receivedAnything = false;
+            var message = new Message();
             while (_running && !token.IsCancellationRequested)
             {
                 ISolarXRTransport transport = _transport ?? throw new IOException("Not connected");
-                byte[] frame;
                 try
                 {
-                    frame = transport.ReadMessage(receivedAnything ? 0 : FirstMessageTimeoutMs);
+                    transport.ReadMessage(message, receivedAnything ? 0 : FirstMessageTimeoutMs);
                 }
                 catch (TimeoutException)
                 {
@@ -381,9 +459,13 @@ namespace Basis.Integration.SlimeVR
                     throw;
                 }
                 receivedAnything = true;
+                if (transport.AnswersEveryMessage)
+                {
+                    Answer(transport);
+                }
                 try
                 {
-                    ParseBundle(frame);
+                    ParseBundle(new ByteBuffer(message, 0));
                 }
                 catch (Exception e)
                 {
@@ -399,9 +481,17 @@ namespace Basis.Integration.SlimeVR
             }
         }
 
-        private void ParseBundle(byte[] frame)
+        private void ParseBundle(ByteBuffer message)
         {
-            var bundle = MessageBundle.GetRootAsMessageBundle(new ByteBuffer(frame));
+            BasisSolarXRBoneFeed.Fields root = default;
+            root.__init(message.GetInt(0), message);
+            LearnServer(root);
+            if (_sendsBones == true)
+            {
+                ParseBoneBundle(root);
+                return;
+            }
+            var bundle = MessageBundle.GetRootAsMessageBundle(message);
 
             for (int i = 0; i < bundle.RpcMsgsLength; i++)
             {
@@ -413,7 +503,8 @@ namespace Basis.Integration.SlimeVR
                 HandleRpc(header.Value);
             }
 
-            for (int i = 0; i < bundle.DataFeedMsgsLength; i++)
+            // Until an update showed which server this is, none can be read safely.
+            for (int i = 0; _sendsBones != null && i < bundle.DataFeedMsgsLength; i++)
             {
                 var header = bundle.DataFeedMsgs(i);
                 if (!header.HasValue || header.Value.MessageType != DataFeedMessage.DataFeedUpdate)
@@ -421,6 +512,52 @@ namespace Basis.Integration.SlimeVR
                     continue;
                 }
                 HandleDataFeedUpdate(header.Value.MessageAsDataFeedUpdate());
+            }
+        }
+
+        /// <summary>Both kinds of server understand the same feed request, and the first update shows which one this is.</summary>
+        private void LearnServer(BasisSolarXRBoneFeed.Fields root)
+        {
+            for (int i = 0; _sendsBones == null && i < root.Length(0); i++)
+            {
+                if (!TryGetUpdate(root.Item(0, i), out BasisSolarXRBoneFeed.Fields update))
+                {
+                    continue;
+                }
+                _sendsBones = BasisSolarXRBoneFeed.HasBones(update);
+                if (_sendsBones != null)
+                {
+                    RequestSkeletonConfig();
+                }
+            }
+        }
+
+        private static bool TryGetUpdate(BasisSolarXRBoneFeed.Fields header, out BasisSolarXRBoneFeed.Fields update)
+        {
+            update = default;
+            return header.Byte(0) == (byte)DataFeedMessage.DataFeedUpdate && header.TryTable(1, out update);
+        }
+
+        private void ParseBoneBundle(BasisSolarXRBoneFeed.Fields root)
+        {
+            int answers = root.Length(1);
+            for (int i = 0; i < answers; i++)
+            {
+                byte[] reply = BasisSolarXRBoneFeed.ReadRpc(root.Item(1, i), SkeletonConfigReceived, ResetStatusReceived);
+                if (reply != null)
+                {
+                    _ = SendAsync(reply);
+                }
+            }
+            int updates = root.Length(0);
+            for (int i = 0; i < updates; i++)
+            {
+                if (TryGetUpdate(root.Item(0, i), out BasisSolarXRBoneFeed.Fields update))
+                {
+                    List<SlimeVRTrackerSnapshot> trackers = Pool.RentList();
+                    BasisSolarXRBoneFeed.ReadUpdate(update, Pool, trackers);
+                    TrackersReceived?.Invoke(trackers);
+                }
             }
         }
 
@@ -446,6 +583,12 @@ namespace Basis.Integration.SlimeVR
                     SkeletonConfigReceived?.Invoke(config);
                     break;
                 }
+                case RpcMessage.ResetResponse:
+                {
+                    var response = header.MessageAsResetResponse();
+                    ResetStatusReceived?.Invoke(response.ResetType, response.Status);
+                    break;
+                }
                 case RpcMessage.HeartbeatRequest:
                 {
                     _ = SendAsync(BuildRpc(b =>
@@ -460,7 +603,7 @@ namespace Basis.Integration.SlimeVR
 
         private void HandleDataFeedUpdate(DataFeedUpdate update)
         {
-            var trackers = new List<SlimeVRTrackerSnapshot>();
+            List<SlimeVRTrackerSnapshot> trackers = Pool.RentList();
 
             for (int i = 0; i < update.DevicesLength; i++)
             {
@@ -471,10 +614,10 @@ namespace Basis.Integration.SlimeVR
                 }
                 var hardwareInfo = device.Value.HardwareInfo;
                 var hardwareStatus = device.Value.HardwareStatus;
-                string deviceName = device.Value.CustomName;
+                string deviceName = Pool.Text(device.Value.GetCustomNameBytes());
                 if (string.IsNullOrEmpty(deviceName) && hardwareInfo.HasValue)
                 {
-                    deviceName = hardwareInfo.Value.DisplayName ?? hardwareInfo.Value.Model;
+                    deviceName = Pool.Text(hardwareInfo.Value.GetDisplayNameBytes()) ?? Pool.Text(hardwareInfo.Value.GetModelBytes());
                 }
 
                 for (int t = 0; t < device.Value.TrackersLength; t++)
@@ -494,20 +637,12 @@ namespace Basis.Integration.SlimeVR
                     if (hardwareStatus.HasValue)
                     {
                         var status = hardwareStatus.Value;
-                        if (status.BatteryPctEstimate.HasValue)
-                        {
-                            snapshot.HasBattery = true;
-                            snapshot.BatteryPercent = status.BatteryPctEstimate.Value;
-                        }
+                        snapshot.SetBattery(status.BatteryPctEstimate.HasValue, status.BatteryPctEstimate ?? 0);
                         if (status.BatteryVoltage.HasValue)
                         {
                             snapshot.BatteryVoltage = status.BatteryVoltage.Value;
                         }
-                        if (status.Rssi.HasValue)
-                        {
-                            snapshot.HasRssi = true;
-                            snapshot.RssiDbm = status.Rssi.Value;
-                        }
+                        snapshot.SetSignal(status.Rssi.HasValue, status.Rssi ?? 0);
                     }
                     trackers.Add(snapshot);
                 }
@@ -525,19 +660,18 @@ namespace Basis.Integration.SlimeVR
             TrackersReceived?.Invoke(trackers);
         }
 
-        private static SlimeVRTrackerSnapshot BuildSnapshot(TrackerData tracker, bool isSynthetic)
+        private SlimeVRTrackerSnapshot BuildSnapshot(TrackerData tracker, bool isSynthetic)
         {
-            var snapshot = new SlimeVRTrackerSnapshot
-            {
-                Status = tracker.Status,
-                IsSynthetic = isSynthetic
-            };
+            SlimeVRTrackerSnapshot snapshot = Pool.Rent();
+            snapshot.Status = tracker.Status;
+            snapshot.IsSynthetic = isSynthetic;
+            snapshot.TrackerId = tracker.TrackerId?.TrackerNum ?? 0;
             var info = tracker.Info;
             if (info.HasValue)
             {
                 snapshot.BodyPart = info.Value.BodyPart;
-                snapshot.DisplayName = info.Value.DisplayName;
-                snapshot.CustomName = info.Value.CustomName;
+                snapshot.DisplayName = Pool.Text(info.Value.GetDisplayNameBytes());
+                snapshot.CustomName = Pool.Text(info.Value.GetCustomNameBytes());
                 snapshot.IsHmd = info.Value.IsHmd;
                 snapshot.IsComputed = info.Value.IsComputed;
                 snapshot.IsImu = info.Value.IsImu;
@@ -612,9 +746,11 @@ namespace Basis.Integration.SlimeVR
             bool pose = EnablePoseFeed;
             ushort intervalMs = pose ? PoseFeedIntervalMs : DataFeedIntervalMs;
 
-            var deviceTrackerMask = TrackerDataMask.CreateTrackerDataMask(b, info: true, status: true, rotation: pose, position: pose);
+            var deviceTrackerMask = TrackerDataMask.CreateTrackerDataMask(b, info: true, status: true, rotation: true, position: pose);
             var deviceMask = DeviceDataMask.CreateDeviceDataMask(b, deviceTrackerMask, device_data: true);
-            var syntheticMask = TrackerDataMask.CreateTrackerDataMask(b, info: true, status: true, rotation: pose, position: pose);
+            // Servers that send bones read this as their list of bone fields: part, length, rotation, orientation and, in the
+            // place of the acceleration no computed tracker has, the end of the bone.
+            var syntheticMask = TrackerDataMask.CreateTrackerDataMask(b, info: true, status: true, rotation: pose, position: pose, raw_acceleration: pose);
             var config = DataFeedConfig.CreateDataFeedConfig(b,
                 minimum_time_since_last: intervalMs,
                 data_maskOffset: deviceMask,
@@ -666,6 +802,33 @@ namespace Basis.Integration.SlimeVR
             }
         }
 
+        /// <summary>
+        /// The server writes its feed to the websocket as small pieces without turning Nagle's algorithm off, so each one waits
+        /// until the one before is acknowledged, and a system that has nothing to send holds that acknowledgement back for some
+        /// 40 ms: the poses then arrive in bunches, 25 times a second. Anything sent back carries the acknowledgement with it,
+        /// and a bundle with nothing in it asks nothing of the server.
+        /// </summary>
+        private void Answer(ISolarXRTransport transport)
+        {
+            _writeGate.Wait();
+            try
+            {
+                transport.WriteMessage(EmptyBundle);
+            }
+            finally
+            {
+                _writeGate.Release();
+            }
+        }
+
+        private static byte[] BuildEmptyBundle()
+        {
+            var b = new FlatBufferBuilder(16);
+            MessageBundle.StartMessageBundle(b);
+            b.Finish(MessageBundle.EndMessageBundle(b).Value);
+            return b.SizedByteArray();
+        }
+
         private void CloseTransport()
         {
             ISolarXRTransport transport = Interlocked.Exchange(ref _transport, null);
@@ -683,6 +846,42 @@ namespace Basis.Integration.SlimeVR
 
         // ---- Transports ----
 
+        /// <summary>
+        /// The message last received. Its bytes are overwritten by the next one, and reading past its end still fails, so a
+        /// message cut short is never completed from an older one.
+        /// </summary>
+        private sealed class Message : ByteBufferAllocator
+        {
+            private const int LongestBytes = 16 * 1024 * 1024;
+
+            public Message()
+            {
+                Buffer = new byte[16 * 1024];
+            }
+
+            public void Clear() => Length = 0;
+
+            public void Add(int count) => Length += count;
+
+            /// <summary>The free bytes behind the message, at least <paramref name="count"/>.</summary>
+            public ArraySegment<byte> Room(int count)
+            {
+                if (count < 0 || Length + count > LongestBytes)
+                {
+                    throw new IOException($"SolarXR message too large ({Length} + {count} bytes)");
+                }
+                if (Buffer.Length < Length + count)
+                {
+                    byte[] longer = new byte[Math.Max(Length + count, 2 * Buffer.Length)];
+                    System.Buffer.BlockCopy(Buffer, 0, longer, 0, Length);
+                    Buffer = longer;
+                }
+                return new ArraySegment<byte>(Buffer, Length, Buffer.Length - Length);
+            }
+
+            public override void GrowFront(int newSize) => throw new NotSupportedException();
+        }
+
         private interface ISolarXRTransport : IDisposable
         {
             /// <summary>
@@ -690,10 +889,13 @@ namespace Basis.Integration.SlimeVR
             /// throws TimeoutException (and kills the connection) when timeoutMs is positive and
             /// nothing arrived in time. timeoutMs &lt;= 0 waits forever.
             /// </summary>
-            byte[] ReadMessage(int timeoutMs);
+            void ReadMessage(Message message, int timeoutMs);
 
             /// <summary>Write one whole MessageBundle payload. Caller serializes writes.</summary>
             void WriteMessage(byte[] payload);
+
+            /// <summary>True when the server holds its next message back until something is heard from this side.</summary>
+            bool AnswersEveryMessage { get; }
         }
 
         /// <summary>Pipe/socket framing: 4-byte little-endian length prefix, length includes the prefix itself.</summary>
@@ -702,22 +904,21 @@ namespace Basis.Integration.SlimeVR
             private readonly Stream _stream;
             private readonly byte[] _lengthBuffer = new byte[4];
 
+            public bool AnswersEveryMessage => false;
+
             public LengthPrefixedStreamTransport(Stream stream)
             {
                 _stream = stream;
             }
 
-            public byte[] ReadMessage(int timeoutMs)
+            public void ReadMessage(Message message, int timeoutMs)
             {
-                ReadExact(_lengthBuffer, 4, timeoutMs);
+                ReadExact(new ArraySegment<byte>(_lengthBuffer), timeoutMs);
                 int total = (_lengthBuffer[0] | (_lengthBuffer[1] << 8) | (_lengthBuffer[2] << 16) | (_lengthBuffer[3] << 24)) - 4;
-                if (total < 0 || total > 16 * 1024 * 1024)
-                {
-                    throw new IOException($"Bad SolarXR frame length {total}");
-                }
-                var frame = new byte[total];
-                ReadExact(frame, total, 0);
-                return frame;
+                message.Clear();
+                ArraySegment<byte> room = message.Room(total);
+                ReadExact(new ArraySegment<byte>(room.Array, room.Offset, total), 0);
+                message.Add(total);
             }
 
             public void WriteMessage(byte[] payload)
@@ -735,15 +936,15 @@ namespace Basis.Integration.SlimeVR
                 _stream.Flush();
             }
 
-            private void ReadExact(byte[] buffer, int count, int timeoutMs)
+            private void ReadExact(ArraySegment<byte> into, int timeoutMs)
             {
                 int offset = 0;
-                while (offset < count)
+                while (offset < into.Count)
                 {
                     int read;
                     if (timeoutMs > 0)
                     {
-                        var pending = _stream.ReadAsync(buffer, offset, count - offset);
+                        var pending = _stream.ReadAsync(into.Array, into.Offset + offset, into.Count - offset);
                         if (!pending.Wait(timeoutMs))
                         {
                             // Abandon the connection: the pending read still owns the buffer.
@@ -754,7 +955,7 @@ namespace Basis.Integration.SlimeVR
                     }
                     else
                     {
-                        read = _stream.Read(buffer, offset, count - offset);
+                        read = _stream.Read(into.Array, into.Offset + offset, into.Count - offset);
                     }
                     if (read <= 0)
                     {
@@ -771,24 +972,27 @@ namespace Basis.Integration.SlimeVR
         private sealed class WebSocketTransport : ISolarXRTransport
         {
             private readonly ClientWebSocket _webSocket;
-            private readonly byte[] _receiveBuffer = new byte[64 * 1024];
+            private const int RoomBytes = 4 * 1024;
+
+            /// <summary>Windows acknowledges a local connection at once.</summary>
+            public bool AnswersEveryMessage => RuntimeInformation.IsOSPlatform(OSPlatform.Linux);
 
             public WebSocketTransport(ClientWebSocket webSocket)
             {
                 _webSocket = webSocket;
             }
 
-            public byte[] ReadMessage(int timeoutMs)
+            public void ReadMessage(Message message, int timeoutMs)
             {
                 using var timeout = timeoutMs > 0 ? new CancellationTokenSource(timeoutMs) : null;
-                using var message = new MemoryStream();
+                message.Clear();
                 while (true)
                 {
                     WebSocketReceiveResult result;
                     try
                     {
                         result = _webSocket
-                            .ReceiveAsync(new ArraySegment<byte>(_receiveBuffer), timeout?.Token ?? CancellationToken.None)
+                            .ReceiveAsync(message.Room(RoomBytes), timeout?.Token ?? CancellationToken.None)
                             .GetAwaiter().GetResult();
                     }
                     catch (OperationCanceledException)
@@ -800,20 +1004,17 @@ namespace Basis.Integration.SlimeVR
                     {
                         throw new IOException("Websocket closed");
                     }
-                    message.Write(_receiveBuffer, 0, result.Count);
-                    if (message.Length > 16 * 1024 * 1024)
+                    message.Add(result.Count);
+                    if (!result.EndOfMessage)
                     {
-                        throw new IOException("Websocket message too large");
+                        continue;
                     }
-                    if (result.EndOfMessage)
+                    // Text messages are unused by the protocol; skip any that appear.
+                    if (result.MessageType == WebSocketMessageType.Binary)
                     {
-                        // Text messages are unused by the protocol; skip any that appear.
-                        if (result.MessageType == WebSocketMessageType.Binary)
-                        {
-                            return message.ToArray();
-                        }
-                        message.SetLength(0);
+                        return;
                     }
+                    message.Clear();
                 }
             }
 

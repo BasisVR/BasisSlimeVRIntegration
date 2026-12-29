@@ -45,14 +45,14 @@ namespace Basis.Integration.SlimeVR
 
         private bool PollPose()
         {
-            if (!BasisSlimeVRTrackerSource.TryGetTrackerPose(BodyPart, out Vector3 position, out Quaternion rotation))
+            if (!BasisSlimeVRTrackerSource.TryGetTrackerPose(BodyPart, out Vector3 position, out Quaternion rotation, out float lift))
             {
                 return false;
             }
 
-            // The pose already comes back in Basis unscaled playspace (the source anchors it to the HMD's
-            // UnscaledDeviceCoord, which the runtime has already offset for seated/play-space shift), so it
-            // is written straight in — passing it through ComputeUnscaledDeviceCoord would double that offset.
+            // The pose comes back in Basis unscaled playspace with the HMD's own seated/play-space lift already in it,
+            // so it is written straight in: ComputeUnscaledDeviceCoord would add that lift again.
+            PoseVerticalLift = lift;
             UnscaledDeviceCoord.position = position;
             UnscaledDeviceCoord.rotation = rotation;
             ConvertToScaledDeviceCoord();
