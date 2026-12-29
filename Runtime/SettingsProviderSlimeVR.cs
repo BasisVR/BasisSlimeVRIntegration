@@ -158,7 +158,7 @@ namespace Basis.Integration.SlimeVR
     internal sealed class SettingsProviderSlimeVRView : MonoBehaviour
     {
         private const float Interval = 0.5f;
-        private const float RowHeight = 44f, ButtonHeight = 76f, CaptionHeight = 38f, SmallText = 20f, RowText = 22f;
+        private const float RowHeight = 44f, ButtonHeight = 76f, CaptionHeight = 38f, HintHeight = 58f, SmallText = 20f, RowText = 22f;
         private const float BatteryWidth = 34f, BatteryRoom = 130f, SignalRoom = 64f, StateRoom = 210f, SizeRoom = 150f, SwitchWidth = 130f, SwitchRoom = 330f;
         private static readonly Color CountingColor = new Color(0.77f, 0.55f, 0.2f);
 
@@ -171,7 +171,7 @@ namespace Basis.Integration.SlimeVR
         private readonly ResetButton[] _buttons = new ResetButton[4];
         private PanelElementDescriptor _look, _trackerCard, _bodyCard, _sourceCard;
         private RectTransform _content, _buttonRow, _trackerList;
-        private TextMeshProUGUI _title, _first, _second, _trackerCaption, _bodyCaption, _serverHeight, _ownHeight, _difference;
+        private TextMeshProUGUI _title, _first, _second, _trackerCaption, _bodyCaption, _sourceHint, _serverHeight, _ownHeight, _difference;
         private Image _dot;
         private PanelDropdown _source;
 
@@ -440,6 +440,14 @@ namespace Basis.Integration.SlimeVR
                 new List<string> { BasisSlimeVRSettings.TrackerSourceOff, BasisSlimeVRSettings.TrackerSourceAuto, BasisSlimeVRSettings.TrackerSourceForce },
                 new List<string> { "settings.slimevr.getTrackers.steamvr", "settings.slimevr.getTrackers.auto", "settings.slimevr.getTrackers.direct" });
             _source.AssignBinding(BasisSlimeVRSettings.TrackerSource);
+
+            _sourceHint = AddCaption(content, "getTrackers.hint");
+            _sourceHint.alignment = TextAlignmentOptions.TopLeft;
+            _sourceHint.textWrappingMode = TextWrappingModes.Normal;
+            _sourceHint.enableAutoSizing = true;
+            _sourceHint.fontSizeMin = SmallText * 0.75f;
+            _sourceHint.fontSizeMax = SmallText;
+            _sourceHint.rectTransform.sizeDelta = new Vector2(0f, HintHeight);
         }
 
         // ---- What they show ------------------------------------------------------------------------
@@ -566,7 +574,7 @@ namespace Basis.Integration.SlimeVR
             return Show(_buttonRow, SettingsProviderSlimeVRStatus.ShowsButtons(state, BasisSlimeVRBridge.HasPoseCountdown))
                 | Show(_trackerCaption, trackers) | Show(_trackerCard, trackers)
                 | Show(_bodyCaption, body) | Show(_bodyCard, body)
-                | Show(_sourceCard, trackers);
+                | Show(_sourceCard, trackers) | Show(_sourceHint, trackers);
         }
 
         private static bool Show(Component part, bool shown)
